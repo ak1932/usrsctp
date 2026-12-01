@@ -4289,7 +4289,9 @@ sctp_ulp_notify(uint32_t notification, struct sctp_tcb *stcb,
 	if ((inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_GONE) ||
 	    (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_ALLGONE) ||
 	    (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_CANT_READ)) {
-		SCTP_INP_READ_UNLOCK(inp);
+		if (notification != SCTP_NOTIFY_PARTIAL_DELVIERY_INDICATION) {
+			SCTP_INP_READ_UNLOCK(inp);
+		}
 		return;
 	}
 
@@ -4309,19 +4311,8 @@ sctp_ulp_notify(uint32_t notification, struct sctp_tcb *stcb,
 	case SCTP_NOTIFY_ASSOC_DOWN:
 		sctp_notify_assoc_change(SCTP_SHUTDOWN_COMP, stcb, error, NULL, false, false, so_locked);
 #if defined(__Userspace__)
-		if (inp->recv_callback) {
-			if (stcb->sctp_socket) {
-				union sctp_sockstore addr;
-				struct sctp_rcvinfo rcv;
-
-				memset(&addr, 0, sizeof(union sctp_sockstore));
-				memset(&rcv, 0, sizeof(struct sctp_rcvinfo));
-				atomic_add_int(&stcb->asoc.refcnt, 1);
-				SCTP_TCB_UNLOCK(stcb);
-				inp->recv_callback(stcb->sctp_socket, addr, NULL, 0, rcv, 0, inp->ulp_info);
-				SCTP_TCB_LOCK(stcb);
-				atomic_subtract_int(&stcb->asoc.refcnt, 1);
-			}
+		if ((inp->recv_callback != NULL) && (stcb->sctp_socket != NULL)) {
+			sctp_queue_recv_callback_assoc_down(inp, stcb);
 		}
 #endif
 		break;
@@ -5267,20 +5258,49 @@ sctp_wakeup_the_read_socket(struct sctp_inpcb *inp,
 	}
 }
 #if defined(__Userspace__)
+/*
+ * Receive callbacks are queued per endpoint and called with no lock held: by
+ * the packet input thread for the endpoints it queued to, and by the timer
+ * tick for the rest. Socket calls never call them. An endpoint's callbacks
+ * run one at a time, in order.
+ */
+struct sctp_recv_cb_entry {
+	TAILQ_ENTRY(sctp_recv_cb_entry) next;
+	union sctp_sockstore addr;
+	struct sctp_rcvinfo rcv;
+	void *data;	/* NULL when the association went down */
+	size_t length;
+	int flags;
+};
 
-void
-sctp_invoke_recv_callback(struct sctp_inpcb *inp,
-                          struct sctp_tcb *stcb,
-                          struct sctp_queued_to_read *control,
-                          int inp_read_lock_held)
+static void
+sctp_queue_recv_cb_entry(struct sctp_inpcb *inp, struct sctp_recv_cb_entry *entry)
 {
-	uint32_t pd_point, length;
-
-	if ((inp->recv_callback == NULL) ||
-	    (stcb == NULL) ||
-	    (stcb->sctp_socket == NULL)) {
-		return;
+	SCTP_INP_READ_LOCK_ASSERT(inp);
+	TAILQ_INSERT_TAIL(&inp->recv_cb_queue, entry, next);
+	SCTP_RECV_CB_LOCK();
+	inp->recv_cb_owner = sctp_userspace_thread_id();
+	if (inp->recv_cb_pending == 0) {
+		/* The reference keeps the endpoint until its queue is delivered. */
+		SCTP_INP_INCR_REF(inp);
+		inp->recv_cb_pending = 1;
+		TAILQ_INSERT_TAIL(&SCTP_BASE_VAR(recv_cb_pending), inp, recv_cb_next);
 	}
+	SCTP_RECV_CB_UNLOCK();
+}
+
+/*
+ * Queues the data of a control for the receive callback, once the message is
+ * complete or reached the partial delivery point. Returns false when out of
+ * memory; the control then stays on the read queue.
+ */
+static bool
+sctp_queue_recv_callback(struct sctp_inpcb *inp,
+                         struct sctp_tcb *stcb,
+                         struct sctp_queued_to_read *control)
+{
+	struct sctp_recv_cb_entry *entry;
+	uint32_t pd_point, length;
 
 	length = control->length;
 	if (stcb != NULL && stcb->sctp_socket != NULL) {
@@ -5297,11 +5317,13 @@ sctp_invoke_recv_callback(struct sctp_inpcb *inp,
 		union sctp_sockstore addr;
 		int flags;
 
-		if ((buffer = malloc(length)) == NULL) {
-			return;
+		/* The callback gets a buffer even for an empty message. */
+		if ((buffer = malloc(length > 0 ? length : 1)) == NULL) {
+			return (false);
 		}
-		if (inp_read_lock_held == 0) {
-			SCTP_INP_READ_LOCK(inp);
+		if ((entry = malloc(sizeof(struct sctp_recv_cb_entry))) == NULL) {
+			free(buffer);
+			return (false);
 		}
 		so = stcb->sctp_socket;
 		for (m = control->data; m; m = SCTP_BUF_NEXT(m)) {
@@ -5354,14 +5376,186 @@ sctp_invoke_recv_callback(struct sctp_inpcb *inp,
 			control->whoFrom = NULL;
 			sctp_free_a_readq(stcb, control);
 		}
-		atomic_add_int(&stcb->asoc.refcnt, 1);
-		SCTP_TCB_UNLOCK(stcb);
-		if (inp_read_lock_held == 0) {
-			SCTP_INP_READ_UNLOCK(inp);
+		entry->data = buffer;
+		entry->length = length;
+		entry->addr = addr;
+		entry->rcv = rcv;
+		entry->flags = flags;
+		sctp_queue_recv_cb_entry(inp, entry);
+	}
+	return (true);
+}
+
+/*
+ * Queues the deliverable messages and notifications of the association for
+ * the receive callback, in the order of the read queue. Called with the TCB
+ * lock held; no lock is released.
+ */
+void
+sctp_invoke_recv_callback(struct sctp_inpcb *inp,
+                          struct sctp_tcb *stcb,
+                          struct sctp_queued_to_read *control,
+                          int inp_read_lock_held)
+{
+	struct sctp_queued_to_read *c, *nc;
+
+	if ((inp->recv_callback == NULL) ||
+	    (stcb == NULL) ||
+	    (stcb->sctp_socket == NULL)) {
+		return;
+	}
+	if (inp_read_lock_held == SCTP_READ_LOCK_NOT_HELD) {
+		SCTP_INP_READ_LOCK(inp);
+	}
+	/* Earlier messages a failed allocation left on the read queue go first. */
+	TAILQ_FOREACH_SAFE(c, &inp->read_queue, next, nc) {
+		if (c->stcb != stcb) {
+			continue;
 		}
-		inp->recv_callback(so, addr, buffer, length, rcv, flags, inp->ulp_info);
-		SCTP_TCB_LOCK(stcb);
-		atomic_subtract_int(&stcb->asoc.refcnt, 1);
+		if (!sctp_queue_recv_callback(inp, stcb, c)) {
+			SCTPDBG(SCTP_DEBUG_USR, "No memory to queue a message for the receive callback\n");
+			break;
+		}
+		if (c == control) {
+			break;
+		}
+	}
+	if (inp_read_lock_held == SCTP_READ_LOCK_NOT_HELD) {
+		SCTP_INP_READ_UNLOCK(inp);
+	}
+}
+
+struct sctp_recv_cb_entry *
+sctp_alloc_recv_cb_entry(void)
+{
+	struct sctp_recv_cb_entry *entry;
+
+	if ((entry = malloc(sizeof(struct sctp_recv_cb_entry))) != NULL) {
+		memset(entry, 0, sizeof(struct sctp_recv_cb_entry));
+	}
+	return (entry);
+}
+
+void
+sctp_free_recv_cb_entry(struct sctp_recv_cb_entry *entry)
+{
+	free(entry);
+}
+
+/*
+ * Queues the callback with no data that tells the application the
+ * association went down, with the entry allocated with the association.
+ * Called with the read lock held.
+ */
+void
+sctp_queue_recv_callback_assoc_down(struct sctp_inpcb *inp, struct sctp_tcb *stcb)
+{
+	struct sctp_recv_cb_entry *entry;
+
+	if ((entry = stcb->recv_cb_assoc_down) == NULL) {
+		/* The receive callback was registered after the association was created. */
+		if ((entry = sctp_alloc_recv_cb_entry()) == NULL) {
+			SCTPDBG(SCTP_DEBUG_USR, "No memory to queue the association down callback\n");
+			return;
+		}
+	}
+	stcb->recv_cb_assoc_down = NULL;
+	sctp_queue_recv_cb_entry(inp, entry);
+}
+
+static void
+sctp_deliver_inp_recv_callbacks(struct sctp_inpcb *inp)
+{
+	struct sctp_recv_cb_entry *entry;
+	struct socket *so;
+	int (*recv_callback)(struct socket *, union sctp_sockstore, void *, size_t,
+	                     struct sctp_rcvinfo, int, void *);
+	void *ulp_info;
+
+	SCTP_INP_READ_LOCK(inp);
+	if (inp->recv_cb_delivering) {
+		/* The thread delivering the queue delivers the new entries too. */
+		SCTP_INP_READ_UNLOCK(inp);
+		return;
+	}
+	inp->recv_cb_delivering = 1;
+	while ((entry = TAILQ_FIRST(&inp->recv_cb_queue)) != NULL) {
+		TAILQ_REMOVE(&inp->recv_cb_queue, entry, next);
+		SCTP_INP_READ_UNLOCK(inp);
+		/* The flags are changed with the inp lock held. */
+		so = NULL;
+		SCTP_INP_RLOCK(inp);
+		recv_callback = inp->recv_callback;
+		ulp_info = inp->ulp_info;
+		if (((inp->sctp_flags & (SCTP_PCB_FLAGS_SOCKET_GONE | SCTP_PCB_FLAGS_SOCKET_ALLGONE)) == 0) &&
+		    (inp->sctp_socket != NULL) &&
+		    (recv_callback != NULL)) {
+			so = inp->sctp_socket;
+			SOCK_LOCK(so);
+			soref(so);
+			SOCK_UNLOCK(so);
+		}
+		SCTP_INP_RUNLOCK(inp);
+		if (so != NULL) {
+			/* The application frees the data. */
+			(*recv_callback)(so, entry->addr, entry->data, entry->length, entry->rcv, entry->flags, ulp_info);
+			ACCEPT_LOCK();
+			SOCK_LOCK(so);
+			sorele(so);
+		} else {
+			free(entry->data);
+		}
+		free(entry);
+		SCTP_INP_READ_LOCK(inp);
+	}
+	inp->recv_cb_delivering = 0;
+	SCTP_INP_READ_UNLOCK(inp);
+}
+
+/*
+ * Calls the receive callbacks queued by sctp_invoke_recv_callback() and
+ * sctp_queue_recv_callback_assoc_down(), for the endpoints the calling thread
+ * queued entries for last (SCTP_RECV_CB_OWN) or for all endpoints
+ * (SCTP_RECV_CB_ALL). The caller must hold no lock.
+ */
+void
+sctp_deliver_recv_callbacks(int which)
+{
+	struct sctp_inpcb *inp;
+	userland_thread_id_t self;
+
+	self = sctp_userspace_thread_id();
+	for (;;) {
+		SCTP_RECV_CB_LOCK();
+		TAILQ_FOREACH(inp, &SCTP_BASE_VAR(recv_cb_pending), recv_cb_next) {
+			if ((which == SCTP_RECV_CB_ALL) ||
+			    sctp_userspace_thread_id_equal(inp->recv_cb_owner, self)) {
+				break;
+			}
+		}
+		if (inp != NULL) {
+			TAILQ_REMOVE(&SCTP_BASE_VAR(recv_cb_pending), inp, recv_cb_next);
+			inp->recv_cb_pending = 0;
+		}
+		SCTP_RECV_CB_UNLOCK();
+		if (inp == NULL) {
+			break;
+		}
+		sctp_deliver_inp_recv_callbacks(inp);
+		SCTP_INP_DECR_REF(inp);
+	}
+}
+
+/* Frees the entries left when the endpoint is freed. */
+void
+sctp_free_recv_callbacks(struct sctp_inpcb *inp)
+{
+	struct sctp_recv_cb_entry *entry;
+
+	while ((entry = TAILQ_FIRST(&inp->recv_cb_queue)) != NULL) {
+		TAILQ_REMOVE(&inp->recv_cb_queue, entry, next);
+		free(entry->data);
+		free(entry);
 	}
 }
 #endif

@@ -3330,6 +3330,7 @@ usrsctp_conninput(void *addr, const void *buffer, size_t length, uint8_t ecn_bit
 	if (m) {
 		sctp_m_freem(m);
 	}
+	sctp_deliver_recv_callbacks(SCTP_RECV_CB_OWN);
 	return;
 }
 

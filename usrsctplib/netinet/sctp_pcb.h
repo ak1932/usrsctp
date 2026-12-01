@@ -301,6 +301,9 @@ struct sctp_base_info {
 #endif
 #if defined(__Userspace__)
 	userland_mutex_t timer_mtx;
+	/* Endpoints with receive callbacks to deliver */
+	userland_mutex_t recv_cb_mtx;
+	TAILQ_HEAD(, sctp_inpcb) recv_cb_pending;
 	userland_thread_t timer_thread;
 	int timer_thread_should_exit;
 	int iterator_thread_started;
@@ -574,6 +577,16 @@ struct sctp_inpcb {
                              struct sctp_rcvinfo, int, void *);
 	uint32_t send_sb_threshold;
 	int (*send_callback)(struct socket *, uint32_t, void *);
+	/*
+	 * Receive callbacks waiting to be delivered, protected by the read
+	 * lock, see sctp_deliver_recv_callbacks().
+	 */
+	TAILQ_HEAD(, sctp_recv_cb_entry) recv_cb_queue;
+	TAILQ_ENTRY(sctp_inpcb) recv_cb_next;
+	uint8_t recv_cb_pending;	/* on recv_cb_pending, protected by recv_cb_mtx */
+	/* The thread that last queued an entry, protected by recv_cb_mtx */
+	userland_thread_id_t recv_cb_owner;
+	uint8_t recv_cb_delivering;	/* a thread is delivering recv_cb_queue */
 #endif
 };
 
@@ -625,6 +638,10 @@ struct sctp_tcb {
 	uint32_t caller1;
 	uint32_t caller2;
 	uint32_t caller3;
+#endif
+#if defined(__Userspace__)
+	/* Allocated with the association, so the callback cannot fail */
+	struct sctp_recv_cb_entry *recv_cb_assoc_down;
 #endif
 };
 

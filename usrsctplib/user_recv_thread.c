@@ -45,6 +45,7 @@
 #include <netinet/sctp_var.h>
 #include <netinet/sctp_pcb.h>
 #include <netinet/sctp_input.h>
+#include <netinet/sctputil.h>
 #if 0
 #if defined(__linux__)
 #include <linux/netlink.h>
@@ -439,6 +440,7 @@ recv_function_raw(void *arg)
 		                             compute_crc,
 		                             ecn,
 		                             SCTP_DEFAULT_VRFID, port);
+		sctp_deliver_recv_callbacks(SCTP_RECV_CB_OWN);
 		if (recvmbuf[0]) {
 			m_freem(recvmbuf[0]);
 		}
@@ -634,6 +636,7 @@ recv_function_raw6(void *arg)
 		                             compute_crc,
 		                             0,
 		                             SCTP_DEFAULT_VRFID, 0);
+		sctp_deliver_recv_callbacks(SCTP_RECV_CB_OWN);
 		if (recvmbuf6[0]) {
 			m_freem(recvmbuf6[0]);
 		}
@@ -850,6 +853,7 @@ recv_function_udp(void *arg)
 		                             compute_crc,
 		                             0,
 		                             SCTP_DEFAULT_VRFID, port);
+		sctp_deliver_recv_callbacks(SCTP_RECV_CB_OWN);
 		if (udprecvmbuf[0]) {
 			m_freem(udprecvmbuf[0]);
 		}
@@ -1048,6 +1052,7 @@ recv_function_udp6(void *arg)
 		                             compute_crc,
 		                             0,
 		                             SCTP_DEFAULT_VRFID, port);
+		sctp_deliver_recv_callbacks(SCTP_RECV_CB_OWN);
 		if (udprecvmbuf6[0]) {
 			m_freem(udprecvmbuf6[0]);
 		}

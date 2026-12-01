@@ -114,6 +114,14 @@ void sctp_invoke_recv_callback(struct sctp_inpcb *,
     struct sctp_tcb *,
     struct sctp_queued_to_read *,
     int);
+struct sctp_recv_cb_entry;
+struct sctp_recv_cb_entry *sctp_alloc_recv_cb_entry(void);
+void sctp_free_recv_cb_entry(struct sctp_recv_cb_entry *);
+void sctp_queue_recv_callback_assoc_down(struct sctp_inpcb *, struct sctp_tcb *);
+#define SCTP_RECV_CB_OWN 0	/* the endpoints the calling thread queued for */
+#define SCTP_RECV_CB_ALL 1
+void sctp_deliver_recv_callbacks(int);
+void sctp_free_recv_callbacks(struct sctp_inpcb *);
 
 #endif
 void

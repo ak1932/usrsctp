@@ -78,6 +78,9 @@ typedef SRWLOCK userland_rwlock_t;
 typedef CONDITION_VARIABLE userland_cond_t;
 #endif
 typedef HANDLE userland_thread_t;
+typedef DWORD userland_thread_id_t;
+#define sctp_userspace_thread_id() GetCurrentThreadId()
+#define sctp_userspace_thread_id_equal(a, b) ((a) == (b))
 #define ADDRESS_FAMILY	unsigned __int8
 #define IPVERSION  4
 #define MAXTTL     255
@@ -302,6 +305,9 @@ typedef pthread_mutex_t userland_mutex_t;
 typedef pthread_rwlock_t userland_rwlock_t;
 typedef pthread_cond_t userland_cond_t;
 typedef pthread_t userland_thread_t;
+typedef pthread_t userland_thread_id_t;
+#define sctp_userspace_thread_id() pthread_self()
+#define sctp_userspace_thread_id_equal(a, b) pthread_equal((a), (b))
 #endif
 
 #if defined(_WIN32) || defined(__native_client__)

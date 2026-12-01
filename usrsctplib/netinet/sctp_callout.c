@@ -178,6 +178,9 @@ sctp_handle_tick(uint32_t elapsed_ticks)
 	}
 	sctp_os_timer_next = NULL;
 	SCTP_TIMERQ_UNLOCK();
+#if defined(__Userspace__)
+	sctp_deliver_recv_callbacks(SCTP_RECV_CB_ALL);
+#endif
 }
 
 #if defined(__APPLE__) && !defined(__Userspace__)

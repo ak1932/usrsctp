@@ -690,4 +690,25 @@
 #define SCTP_DECR_STRMOQ_COUNT() \
 	atomic_subtract_int(&SCTP_BASE_INFO(ipi_count_strmoq), 1)
 
+/* Endpoints with receive callbacks to deliver */
+#if defined(_WIN32)
+#define SCTP_RECV_CB_LOCK_INIT() \
+	InitializeCriticalSection(&SCTP_BASE_VAR(recv_cb_mtx))
+#define SCTP_RECV_CB_LOCK_DESTROY() \
+	DeleteCriticalSection(&SCTP_BASE_VAR(recv_cb_mtx))
+#define SCTP_RECV_CB_LOCK() \
+	EnterCriticalSection(&SCTP_BASE_VAR(recv_cb_mtx))
+#define SCTP_RECV_CB_UNLOCK() \
+	LeaveCriticalSection(&SCTP_BASE_VAR(recv_cb_mtx))
+#else
+#define SCTP_RECV_CB_LOCK_INIT() \
+	(void)pthread_mutex_init(&SCTP_BASE_VAR(recv_cb_mtx), &SCTP_BASE_VAR(mtx_attr))
+#define SCTP_RECV_CB_LOCK_DESTROY() \
+	(void)pthread_mutex_destroy(&SCTP_BASE_VAR(recv_cb_mtx))
+#define SCTP_RECV_CB_LOCK() \
+	(void)pthread_mutex_lock(&SCTP_BASE_VAR(recv_cb_mtx))
+#define SCTP_RECV_CB_UNLOCK() \
+	(void)pthread_mutex_unlock(&SCTP_BASE_VAR(recv_cb_mtx))
+#endif
+
 #endif

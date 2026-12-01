@@ -2681,6 +2681,9 @@ sctp_inpcb_alloc(struct socket *so, uint32_t vrf_id)
 	inp->recv_callback = NULL;
 	inp->send_callback = NULL;
 	inp->send_sb_threshold = 0;
+	TAILQ_INIT(&inp->recv_cb_queue);
+	inp->recv_cb_pending = 0;
+	inp->recv_cb_delivering = 0;
 #endif
 	/* init the small hash table we use to track asocid <-> tcb */
 	inp->sctp_asocidhash = SCTP_HASH_INIT(SCTP_STACK_VTAG_HASH_SIZE, &inp->hashasocidmark);
@@ -4150,6 +4153,9 @@ sctp_inpcb_free(struct sctp_inpcb *inp, int immediate, int from)
 	crfree(inp->ip_inp.inp.inp_cred);
 	INP_LOCK_DESTROY(&inp->ip_inp.inp);
 #endif
+#if defined(__Userspace__)
+	sctp_free_recv_callbacks(inp);
+#endif
 	SCTP_INP_LOCK_DESTROY(inp);
 	SCTP_INP_READ_LOCK_DESTROY(inp);
 	SCTP_ASOC_CREATE_LOCK_DESTROY(inp);
@@ -4775,6 +4781,9 @@ sctp_aloc_assoc_locked(struct sctp_inpcb *inp, struct sockaddr *firstaddr,
 	struct sctpasochead *head;
 	uint16_t rport;
 	int err;
+#if defined(__Userspace__)
+	struct sctp_recv_cb_entry *assoc_down;
+#endif
 
 	SCTP_INP_INFO_WLOCK_ASSERT();
 	SCTP_INP_WLOCK_ASSERT(inp);
@@ -4933,9 +4942,22 @@ sctp_aloc_assoc_locked(struct sctp_inpcb *inp, struct sockaddr *firstaddr,
 			return (NULL);
 		}
 	}
+#if defined(__Userspace__)
+	/* The association down callback of an endpoint with a receive callback */
+	assoc_down = NULL;
+	if ((inp->recv_callback != NULL) &&
+	    ((assoc_down = sctp_alloc_recv_cb_entry()) == NULL)) {
+		SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_PCB, ENOMEM);
+		*error = ENOMEM;
+		return (NULL);
+	}
+#endif
 	stcb = SCTP_ZONE_GET(SCTP_BASE_INFO(ipi_zone_asoc), struct sctp_tcb);
 	if (stcb == NULL) {
 		/* out of memory? */
+#if defined(__Userspace__)
+		sctp_free_recv_cb_entry(assoc_down);
+#endif
 		SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_PCB, ENOMEM);
 		*error = ENOMEM;
 		return (NULL);
@@ -4944,6 +4966,9 @@ sctp_aloc_assoc_locked(struct sctp_inpcb *inp, struct sockaddr *firstaddr,
 
 	memset(stcb, 0, sizeof(*stcb));
 	asoc = &stcb->asoc;
+#if defined(__Userspace__)
+	stcb->recv_cb_assoc_down = assoc_down;
+#endif
 
 	SCTP_TCB_LOCK_INIT(stcb);
 	stcb->rport = rport;
@@ -4953,6 +4978,9 @@ sctp_aloc_assoc_locked(struct sctp_inpcb *inp, struct sockaddr *firstaddr,
 	if ((err = sctp_init_asoc(inp, stcb, override_tag, initial_tsn, vrf_id, o_streams))) {
 		/* failed */
 		SCTP_TCB_LOCK_DESTROY(stcb);
+#if defined(__Userspace__)
+		sctp_free_recv_cb_entry(stcb->recv_cb_assoc_down);
+#endif
 		SCTP_ZONE_FREE(SCTP_BASE_INFO(ipi_zone_asoc), stcb);
 		SCTP_DECR_ASOC_COUNT();
 		*error = err;
@@ -4985,6 +5013,9 @@ sctp_aloc_assoc_locked(struct sctp_inpcb *inp, struct sockaddr *firstaddr,
 		SCTP_TCB_LOCK_DESTROY(stcb);
 		LIST_REMOVE(stcb, sctp_asocs);
 		LIST_REMOVE(stcb, sctp_tcbasocidhash);
+#if defined(__Userspace__)
+		sctp_free_recv_cb_entry(stcb->recv_cb_assoc_down);
+#endif
 		SCTP_ZONE_FREE(SCTP_BASE_INFO(ipi_zone_asoc), stcb);
 		SCTP_LTRACE_ERR_RET(inp, NULL, NULL, SCTP_FROM_SCTP_PCB, ENOBUFS);
 		*error = ENOBUFS;
@@ -5802,6 +5833,10 @@ sctp_free_assoc(struct sctp_inpcb *inp, struct sctp_tcb *stcb, int from_inpcbfre
 	/* TEMP CODE */
 	stcb->freed_from_where = from_location;
 #endif
+#if defined(__Userspace__)
+	sctp_free_recv_cb_entry(stcb->recv_cb_assoc_down);
+	stcb->recv_cb_assoc_down = NULL;
+#endif
 #ifdef SCTP_TRACK_FREED_ASOCS
 	if (inp->sctp_flags & SCTP_PCB_FLAGS_SOCKET_GONE) {
 		/* now clean up the tasoc itself */
@@ -6556,6 +6591,10 @@ sctp_pcb_init(void)
 	LIST_INIT(&SCTP_BASE_INFO(addr_wq));
 
 	SCTP_WQ_ADDR_INIT();
+#if defined(__Userspace__)
+	SCTP_RECV_CB_LOCK_INIT();
+	TAILQ_INIT(&SCTP_BASE_VAR(recv_cb_pending));
+#endif
 	/* not sure if we need all the counts */
 	SCTP_BASE_INFO(ipi_count_ep) = 0;
 	/* assoc/tcb zone info */
@@ -6821,6 +6860,9 @@ retry:
 	SCTP_INP_INFO_LOCK_DESTROY();
 
 	SCTP_WQ_ADDR_DESTROY();
+#if defined(__Userspace__)
+	SCTP_RECV_CB_LOCK_DESTROY();
+#endif
 
 #if defined(__APPLE__) && !defined(__Userspace__)
 #if defined(APPLE_LEOPARD) || defined(APPLE_SNOWLEOPARD) || defined(APPLE_LION) || defined(APPLE_MOUNTAINLION)
